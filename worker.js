@@ -85,11 +85,7 @@ export default {
       ]);
       if (!sender || !recipient || !sender.updateTime || !recipient.updateTime) return reply({ error: "Не удалось найти оба профиля." }, 404);
       const senderName = strField(sender, "username");
-      const recipientName = strField(recipient, "username");
       if (!senderName) return reply({ error: "У отправителя не найден игровой логин." }, 409);
-      if (!recipientName || recipientName.toLowerCase() !== username.toLowerCase()) {
-        return reply({ error: "Юзернейм получателя не совпадает с записью профиля." }, 409);
-      }
       const senderBalance = balanceField(sender), recipientBalance = balanceField(recipient);
       if (!Number.isSafeInteger(senderBalance) || !Number.isSafeInteger(recipientBalance) || senderBalance < 0 || recipientBalance < 0 || senderBalance < amount) return reply({ error: "На балансе недостаточно апов или данные баланса некорректны." }, 409);
       if (!Number.isSafeInteger(recipientBalance + amount)) return reply({ error: "У получателя слишком большой баланс для этого перевода." }, 409);
@@ -100,8 +96,16 @@ export default {
         { update: { name: `${base}/users/${recipientUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(recipientBalance + amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: recipient.updateTime } }
       ];
       const commit = await fetch(`${base}:commit`, { method: "POST", headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" }, body: JSON.stringify({ writes }) });
-      const result = await commit.json();
-      if (!commit.ok) return reply({ error: "Баланс изменился одновременно. Обнови страницу и попробуй ещё раз." }, 409);
+      const result = await commit.json().catch(() => ({}));
+      if (!commit.ok) {
+        // Return a useful, bounded diagnostic without exposing tokens or service-account data.
+        const code = String(result?.error?.status || `HTTP_${commit.status}`).slice(0, 60);
+        const detail = String(result?.error?.message || "Firestore не принял запись.").slice(0, 240);
+        const isConflict = commit.status === 409 || code === "ABORTED" || code === "FAILED_PRECONDITION";
+        return reply({ error: isConflict
+          ? `Конфликт записи (${code}): ${detail}. Обнови страницу и попробуй ещё раз.`
+          : `Ошибка Firestore (${code}): ${detail}` }, isConflict ? 409 : 500);
+      }
       return reply({ ok: true, amount, balance: senderBalance - amount });
     } catch (e) {
       return reply({ error: e?.message || "Внутренняя ошибка перевода." }, 500);
