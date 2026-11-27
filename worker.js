@@ -91,9 +91,11 @@ export default {
       if (!Number.isSafeInteger(recipientBalance + amount)) return reply({ error: "У получателя слишком большой баланс для этого перевода." }, 409);
 
       const base = `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents`;
+      // Firestore commit Write.update.name must be a resource name, not an HTTPS URL.
+      const resourceRoot = `projects/${project}/databases/(default)/documents`;
       const writes = [
-        { update: { name: `${base}/users/${senderUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(senderBalance - amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: sender.updateTime } },
-        { update: { name: `${base}/users/${recipientUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(recipientBalance + amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: recipient.updateTime } }
+        { update: { name: `${resourceRoot}/users/${senderUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(senderBalance - amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: sender.updateTime } },
+        { update: { name: `${resourceRoot}/users/${recipientUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(recipientBalance + amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: recipient.updateTime } }
       ];
       const commit = await fetch(`${base}:commit`, { method: "POST", headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" }, body: JSON.stringify({ writes }) });
       const result = await commit.json().catch(() => ({}));
