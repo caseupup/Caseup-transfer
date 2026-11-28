@@ -33,6 +33,7 @@ async function googleAccessToken(sa) {
   return data.access_token;
 }
 function firestoreBase(project) { return `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents`; }
+function firestoreDocumentName(project, path) { return `projects/${project}/databases/(default)/documents/${path}`; }
 async function getDoc(project, path, token) {
   const res = await fetch(`${firestoreBase(project)}/${path}`, { headers: { Authorization: `Bearer ${token}` } });
   if (res.status === 404) return null;
@@ -186,7 +187,7 @@ async function claimDailyBonus(request, env) {
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ writes: [{
-      update: { name: `${base}/users/${uid}`, fields: { state: { mapValue: { fields: {
+      update: { name: firestoreDocumentName(project, `users/${uid}`), fields: { state: { mapValue: { fields: {
         balance: { integerValue: String(newBalance) },
         bonusAt: { doubleValue: String(now) }
       } } } } },
@@ -225,8 +226,8 @@ async function transferAps(request, env) {
   if (!Number.isSafeInteger(recipientBalance + amount)) return reply({ error: "У получателя слишком большой баланс для этого перевода." }, 409);
   const base = firestoreBase(project);
   const writes = [
-    { update: { name: `${base}/users/${senderUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(senderBalance - amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: sender.updateTime } },
-    { update: { name: `${base}/users/${recipientUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(recipientBalance + amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: recipient.updateTime } }
+    { update: { name: firestoreDocumentName(project, `users/${senderUid}`), fields: { state: { mapValue: { fields: { balance: { integerValue: String(senderBalance - amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: sender.updateTime } },
+    { update: { name: firestoreDocumentName(project, `users/${recipientUid}`), fields: { state: { mapValue: { fields: { balance: { integerValue: String(recipientBalance + amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: recipient.updateTime } }
   ];
   const commit = await fetch(`${base}:commit`, { method: "POST", headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" }, body: JSON.stringify({ writes }) });
   const result = await commit.json().catch(() => ({}));
