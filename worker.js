@@ -33,7 +33,6 @@ async function googleAccessToken(sa) {
   return data.access_token;
 }
 function firestoreBase(project) { return `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents`; }
-function firestoreDocumentName(project, path) { return `projects/${project}/databases/(default)/documents/${path}`; }
 async function getDoc(project, path, token) {
   const res = await fetch(`${firestoreBase(project)}/${path}`, { headers: { Authorization: `Bearer ${token}` } });
   if (res.status === 404) return null;
@@ -56,6 +55,21 @@ async function deleteDoc(project, path, token) {
 function strField(doc, key) { return doc?.fields?.[key]?.stringValue || ""; }
 function numValue(value) { return Number(value?.integerValue ?? value?.doubleValue ?? value?.timestampValue ?? 0); }
 function balanceField(doc) { return numValue(doc?.fields?.state?.mapValue?.fields?.balance); }
+function activeSubscriptionFromDoc(doc) {
+  const tier = String(doc?.fields?.tier?.stringValue || "").toLowerCase();
+  const expiresAt = numValue(doc?.fields?.expiresAt);
+  if (!["vip", "prime", "suprime"].includes(tier) || expiresAt <= Date.now()) return null;
+  return { tier, expiresAt, startedAt: numValue(doc?.fields?.startedAt) };
+}
+function rankTier(tier) { return ({ vip: 1, prime: 2, suprime: 3 })[tier] || 0; }
+function firestoreNumber(value) { return { doubleValue: String(value) }; }
+function firestoreString(value) { return { stringValue: String(value) }; }
+async function firestoreCommit(project, writes, token) {
+  const base = firestoreBase(project);
+  const res = await fetch(`${base}:commit`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ writes }) });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
 async function verifyFirebaseUser(idToken) {
   const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${API_KEY}`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ idToken })
@@ -87,7 +101,7 @@ async function ensureTelegramWebhook(env, origin) {
   await telegramApi(env, "setWebhook", {
     url: `${origin}/telegram/webhook`,
     secret_token: secret,
-    allowed_updates: ["message"],
+    allowed_updates: ["message", "pre_checkout_query"],
     drop_pending_updates: false
   });
 }
@@ -121,7 +135,15 @@ async function handleTelegramWebhook(request, env) {
   const supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
   if (!supplied || supplied !== expected) return new Response("Unauthorized", { status: 401 });
   const update = await request.json().catch(() => ({}));
+  if (update.pre_checkout_query) {
+    await handlePreCheckoutQuery(update.pre_checkout_query, env);
+    return new Response("ok");
+  }
   const message = update.message;
+  if (message?.successful_payment) {
+    await settleSuccessfulPayment(message, env);
+    return new Response("ok");
+  }
   if (!message?.chat?.id || message.chat.type !== "private") return new Response("ok");
   const chatId = message.chat.id;
   const telegramUserId = message.from?.id;
@@ -159,6 +181,148 @@ async function handleTelegramWebhook(request, env) {
   await sendTelegramMessage(env, chatId, "✅ Telegram успешно привязан к твоему профилю CaseUp! Вернись в игру, подпишись на канал @Caseupup и нажми «Забрать бонус».");
   return new Response("ok");
 }
+async function createSubscriptionInvoice(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const idToken = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!idToken) return reply({ error: "Необходим вход в CaseUp." }, 401);
+  const uid = await verifyFirebaseUser(idToken);
+  const body = await request.json().catch(() => ({}));
+  const tier = String(body.tier || "").toLowerCase();
+  const prices = { vip: 299, prime: 649, suprime: 999 };
+  if (!prices[tier]) return reply({ error: "Неизвестный тариф." }, 400);
+  const { project, accessToken } = await firebaseContext(env);
+  const profile = await getDoc(project, `users/${uid}`, accessToken);
+  if (!profile || !profile.updateTime) return reply({ error: "Профиль CaseUp не найден." }, 404);
+  const subscriptionDoc = await getDoc(project, `subscriptions/${uid}`, accessToken);
+  const active = activeSubscriptionFromDoc(subscriptionDoc);
+  if (active && rankTier(active.tier) > rankTier(tier)) return reply({ error: "У тебя уже активен более высокий тариф." }, 409);
+  const stars = active && rankTier(active.tier) < rankTier(tier) ? prices[tier] - prices[active.tier] : prices[tier];
+  if (!Number.isInteger(stars) || stars <= 0) return reply({ error: "Некорректная стоимость подписки." }, 409);
+  const payload = randomCode();
+  const now = Date.now();
+  await patchDoc(project, `subscriptionInvoices/${payload}`, {
+    uid: firestoreString(uid), tier: firestoreString(tier), stars: { integerValue: String(stars) },
+    status: firestoreString("pending"), createdAt: firestoreNumber(now), expiresAt: firestoreNumber(now + 2 * 60 * 60 * 1000)
+  }, accessToken);
+  try {
+    await ensureTelegramWebhook(env, new URL(request.url).origin);
+    const url = await telegramApi(env, "createInvoiceLink", {
+      title: `CaseUp ${tier.toUpperCase()}`,
+      description: `Подписка ${tier.toUpperCase()} на 30 дней`,
+      payload,
+      provider_token: "",
+      currency: "XTR",
+      prices: [{ label: `${tier.toUpperCase()} · 30 дней`, amount: stars }]
+    });
+    return reply({ ok: true, url, stars, tier });
+  } catch (error) {
+    await deleteDoc(project, `subscriptionInvoices/${payload}`, accessToken).catch(() => {});
+    throw error;
+  }
+}
+async function ownerGrantSuprime(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const idToken = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!idToken) return reply({ error: "Необходим вход в CaseUp." }, 401);
+  const uid = await verifyFirebaseUser(idToken);
+  if (uid !== "pfn6jICaIkZxBxwUDzlplkiuHYn1") return reply({ error: "Нет доступа." }, 403);
+  const { project, accessToken } = await firebaseContext(env);
+  const path = `subscriptions/${uid}`;
+  const previous = await getDoc(project, path, accessToken);
+  const active = activeSubscriptionFromDoc(previous);
+  const now = Date.now(), duration = 30 * 24 * 60 * 60 * 1000;
+  const startedAt = active?.startedAt || now;
+  const expiresAt = (active?.tier === "suprime" ? active.expiresAt : now) + duration;
+  const fields = { tier: firestoreString("suprime"), startedAt: firestoreNumber(startedAt), expiresAt: firestoreNumber(expiresAt), source: firestoreString("owner-grant") };
+  const base = firestoreBase(project);
+  const write = { update: { name: `${base}/${path}`, fields }, updateMask: { fieldPaths: Object.keys(fields) }, currentDocument: previous?.updateTime ? { updateTime: previous.updateTime } : { exists: false } };
+  const result = await firestoreCommit(project, [write], accessToken);
+  if (!result.ok) return reply({ error: "Не удалось сохранить Suprime. Обнови страницу и попробуй снова." }, 409);
+  return reply({ ok: true, subscription: { tier: "suprime", startedAt, expiresAt, source: "owner-grant" } });
+}
+async function subscriptionStatus(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const idToken = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!idToken) return reply({ error: "Необходим вход в CaseUp." }, 401);
+  const uid = await verifyFirebaseUser(idToken);
+  const { project, accessToken } = await firebaseContext(env);
+  const doc = await getDoc(project, `subscriptions/${uid}`, accessToken);
+  const active = activeSubscriptionFromDoc(doc);
+  if (!active) return reply({ ok: true, subscription: null });
+  return reply({ ok: true, subscription: { ...active, source: strField(doc, "source") } });
+}
+async function handlePreCheckoutQuery(query, env) {
+  const payload = String(query.invoice_payload || "");
+  let ok = false, errorMessage = "Счёт устарел. Создай новый.";
+  try {
+    const { project, accessToken } = await firebaseContext(env);
+    const invoice = await getDoc(project, `subscriptionInvoices/${payload}`, accessToken);
+    const fields = invoice?.fields || {};
+    const pending = strField(invoice, "status") === "pending";
+    const notExpired = numValue(fields.expiresAt) > Date.now();
+    const currencyOk = query.currency === "XTR";
+    const amountOk = Number(query.total_amount) === numValue(fields.stars);
+    ok = !!invoice && pending && notExpired && currencyOk && amountOk;
+    if (!ok) errorMessage = "Не удалось проверить счёт. Создай новый.";
+  } catch (error) { console.error("Pre-checkout validation failed", error); }
+  await telegramApi(env, "answerPreCheckoutQuery", {
+    pre_checkout_query_id: query.id,
+    ok,
+    ...(ok ? {} : { error_message: errorMessage })
+  });
+}
+async function settleSuccessfulPayment(message, env) {
+  const payment = message?.successful_payment;
+  if (!payment || payment.currency !== "XTR") return;
+  const payload = String(payment.invoice_payload || "");
+  if (!payload) return;
+  const { project, accessToken } = await firebaseContext(env);
+  const invoicePath = `subscriptionInvoices/${payload}`;
+  const invoice = await getDoc(project, invoicePath, accessToken);
+  if (!invoice || strField(invoice, "status") !== "pending") return;
+  const fields = invoice.fields || {};
+  const uid = strField(invoice, "uid");
+  const tier = strField(invoice, "tier").toLowerCase();
+  const stars = numValue(fields.stars);
+  if (!uid || !["vip", "prime", "suprime"].includes(tier) || Number(payment.total_amount) !== stars) return;
+  const profile = await getDoc(project, `users/${uid}`, accessToken);
+  if (!profile?.updateTime) throw new Error("Профиль игрока для оплаты не найден.");
+  const subscriptionPath = `subscriptions/${uid}`;
+  const subscriptionDoc = await getDoc(project, subscriptionPath, accessToken);
+  const current = activeSubscriptionFromDoc(subscriptionDoc);
+  if (current && rankTier(current.tier) > rankTier(tier)) throw new Error("Оплачен тариф ниже уже активного.");
+  const now = Date.now();
+  const thirtyDays = 30 * 24 * 60 * 60 * 1000;
+  let startedAt = now, expiresAt = now + thirtyDays;
+  if (current && current.tier === tier) { startedAt = current.startedAt || now; expiresAt = current.expiresAt + thirtyDays; }
+  else if (current && rankTier(current.tier) < rankTier(tier)) { startedAt = current.startedAt || now; expiresAt = current.expiresAt; }
+  const base = firestoreBase(project);
+  const subscriptionFields = {
+    tier: firestoreString(tier), startedAt: firestoreNumber(startedAt), expiresAt: firestoreNumber(expiresAt),
+    source: firestoreString("telegram-stars"), paymentChargeId: firestoreString(payment.telegram_payment_charge_id || "")
+  };
+  const subscriptionUpdate = {
+    update: { name: `${base}/${subscriptionPath}`, fields: subscriptionFields },
+    updateMask: { fieldPaths: Object.keys(subscriptionFields) },
+    currentDocument: subscriptionDoc?.updateTime ? { updateTime: subscriptionDoc.updateTime } : { exists: false }
+  };
+  const invoiceUpdate = {
+    update: { name: `${base}/${invoicePath}`, fields: {
+      status: firestoreString("paid"), paidAt: firestoreNumber(now),
+      telegramPaymentChargeId: firestoreString(payment.telegram_payment_charge_id || "")
+    } },
+    updateMask: { fieldPaths: ["status", "paidAt", "telegramPaymentChargeId"] },
+    currentDocument: { updateTime: invoice.updateTime }
+  };
+  const committed = await firestoreCommit(project, [invoiceUpdate, subscriptionUpdate], accessToken);
+  if (!committed.ok) {
+    const latest = await getDoc(project, invoicePath, accessToken);
+    if (strField(latest, "status") === "paid") return;
+    throw new Error("Не удалось подтвердить подписку в Firestore; Telegram повторит уведомление.");
+  }
+  if (message.chat?.id) await sendTelegramMessage(env, message.chat.id, `✅ Подписка ${tier.toUpperCase()} активирована в CaseUp на 30 дней.`);
+}
+
 async function claimDailyBonus(request, env) {
   const auth = request.headers.get("Authorization") || "";
   const idToken = auth.startsWith("Bearer ") ? auth.slice(7) : "";
@@ -177,17 +341,23 @@ async function claimDailyBonus(request, env) {
   const oldBalance = balanceField(profile);
   const oldBonusAt = numValue(stateFields.bonusAt);
   const now = Date.now();
-  const cooldown = 86400000 - (now - oldBonusAt);
+  const subscriptionDoc = await getDoc(project, `subscriptions/${uid}`, accessToken);
+  const active = activeSubscriptionFromDoc(subscriptionDoc);
+  const tier = active?.tier || null;
+  const cooldownMs = tier === "suprime" ? 6 * 60 * 60 * 1000 : (tier === "vip" || tier === "prime") ? 12 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+  const minBonus = tier === "suprime" ? 500 : tier === "prime" ? 250 : tier === "vip" ? 100 : 50;
+  const maxBonus = tier === "suprime" ? 2500 : tier === "prime" ? 1000 : tier === "vip" ? 600 : 300;
+  const cooldown = cooldownMs - (now - oldBonusAt);
   if (cooldown > 0) return reply({ ok: false, code: "cooldown", remainingMs: cooldown, error: "Следующий бонус ещё не доступен." }, 429);
-  if (!Number.isSafeInteger(oldBalance) || oldBalance < 0 || !Number.isSafeInteger(oldBalance + 300)) return reply({ error: "Баланс профиля некорректен." }, 409);
-  const amount = 50 + Math.floor(Math.random() * 251);
+  if (!Number.isSafeInteger(oldBalance) || oldBalance < 0 || !Number.isSafeInteger(oldBalance + maxBonus)) return reply({ error: "Баланс профиля некорректен." }, 409);
+  const amount = minBonus + Math.floor(Math.random() * (maxBonus - minBonus + 1));
   const newBalance = oldBalance + amount;
   const base = firestoreBase(project);
   const commit = await fetch(`${base}:commit`, {
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ writes: [{
-      update: { name: firestoreDocumentName(project, `users/${uid}`), fields: { state: { mapValue: { fields: {
+      update: { name: `${base}/users/${uid}`, fields: { state: { mapValue: { fields: {
         balance: { integerValue: String(newBalance) },
         bonusAt: { doubleValue: String(now) }
       } } } } },
@@ -200,44 +370,108 @@ async function claimDailyBonus(request, env) {
   return reply({ ok: true, amount, balance: newBalance, bonusAt: now });
 }
 
+function moscowDayKey(timestamp = Date.now()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Moscow", year: "numeric", month: "2-digit", day: "2-digit"
+  }).formatToParts(new Date(timestamp));
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+function transferDailyLimit(tier) {
+  if (tier === "suprime") return null;
+  if (tier === "prime") return 25000;
+  if (tier === "vip") return 15000;
+  return 5000;
+}
 async function transferAps(request, env) {
   const auth = request.headers.get("Authorization") || "";
   const idToken = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   if (!idToken) return reply({ error: "Необходим вход в CaseUp." }, 401);
-  const body = await request.json();
+  const body = await request.json().catch(() => ({}));
   const amount = body.amount;
   const username = String(body.username || "").trim().replace(/^@/, "");
   if (!Number.isSafeInteger(amount) || amount <= 0) return reply({ error: "Укажи целое количество апов больше нуля." }, 400);
   if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) return reply({ error: "Некорректный юзернейм." }, 400);
+
   const senderUid = await verifyFirebaseUser(idToken);
   const { project, accessToken } = await firebaseContext(env);
   const name = await getDoc(project, `usernames/${encodeURIComponent(username.toLowerCase())}`, accessToken);
   const recipientUid = strField(name, "uid");
   if (!recipientUid) return reply({ error: "Игрок с таким юзернеймом не найден." }, 404);
   if (recipientUid === senderUid) return reply({ error: "Нельзя передать апы самому себе." }, 400);
-  const [sender, recipient] = await Promise.all([
+
+  const [sender, recipient, subscriptionDoc] = await Promise.all([
     getDoc(project, `users/${senderUid}`, accessToken),
-    getDoc(project, `users/${recipientUid}`, accessToken)
+    getDoc(project, `users/${recipientUid}`, accessToken),
+    getDoc(project, `subscriptions/${senderUid}`, accessToken)
   ]);
   if (!sender || !recipient || !sender.updateTime || !recipient.updateTime) return reply({ error: "Не удалось найти оба профиля." }, 404);
   if (!strField(sender, "username")) return reply({ error: "У отправителя не найден игровой логин." }, 409);
+
   const senderBalance = balanceField(sender), recipientBalance = balanceField(recipient);
-  if (!Number.isSafeInteger(senderBalance) || !Number.isSafeInteger(recipientBalance) || senderBalance < 0 || recipientBalance < 0 || senderBalance < amount) return reply({ error: "На балансе недостаточно апов или данные баланса некорректны." }, 409);
-  if (!Number.isSafeInteger(recipientBalance + amount)) return reply({ error: "У получателя слишком большой баланс для этого перевода." }, 409);
-  const base = firestoreBase(project);
-  const writes = [
-    { update: { name: firestoreDocumentName(project, `users/${senderUid}`), fields: { state: { mapValue: { fields: { balance: { integerValue: String(senderBalance - amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: sender.updateTime } },
-    { update: { name: firestoreDocumentName(project, `users/${recipientUid}`), fields: { state: { mapValue: { fields: { balance: { integerValue: String(recipientBalance + amount) } } } } } }, updateMask: { fieldPaths: ["state.balance"] }, currentDocument: { updateTime: recipient.updateTime } }
-  ];
-  const commit = await fetch(`${base}:commit`, { method: "POST", headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" }, body: JSON.stringify({ writes }) });
-  const result = await commit.json().catch(() => ({}));
-  if (!commit.ok) {
-    const code = String(result?.error?.status || `HTTP_${commit.status}`).slice(0, 60);
-    const detail = String(result?.error?.message || "Firestore не принял запись.").slice(0, 240);
-    const isConflict = commit.status === 409 || code === "ABORTED" || code === "FAILED_PRECONDITION";
-    return reply({ error: isConflict ? `Конфликт записи (${code}): ${detail}. Обнови страницу и попробуй ещё раз.` : `Ошибка Firestore (${code}): ${detail}` }, isConflict ? 409 : 500);
+  if (!Number.isSafeInteger(senderBalance) || !Number.isSafeInteger(recipientBalance) || senderBalance < 0 || recipientBalance < 0 || senderBalance < amount) {
+    return reply({ error: "На балансе недостаточно апов или данные баланса некорректны." }, 409);
   }
-  return reply({ ok: true, amount, balance: senderBalance - amount });
+  if (!Number.isSafeInteger(recipientBalance + amount)) return reply({ error: "У получателя слишком большой баланс для этого перевода." }, 409);
+
+  const active = activeSubscriptionFromDoc(subscriptionDoc);
+  const tier = active?.tier || "none";
+  const limit = transferDailyLimit(tier);
+  const now = Date.now();
+  const dayKey = moscowDayKey(now);
+  const resetAt = Date.parse(`${dayKey}T21:00:00.000Z`);
+  const usagePath = `transferUsage/${senderUid}`;
+  const usageDoc = await getDoc(project, usagePath, accessToken);
+  const sameDay = strField(usageDoc, "dayKey") === dayKey;
+  const used = sameDay ? Math.max(0, numValue(usageDoc?.fields?.used)) : 0;
+
+  if (limit !== null && used + amount > limit) {
+    const remaining = Math.max(0, limit - used);
+    return reply({
+      error: `Дневной лимит передачи — ${limit.toLocaleString("ru-RU")} апов. Сегодня осталось ${remaining.toLocaleString("ru-RU")}.`,
+      code: "daily_transfer_limit", used, limit, remaining, resetAt, tier
+    }, 429);
+  }
+
+  const newUsed = used + amount;
+  const usageFields = {
+    dayKey: firestoreString(dayKey),
+    used: { integerValue: String(newUsed) },
+    updatedAt: firestoreNumber(now)
+  };
+  const usageWrite = {
+    update: { name: `${firestoreBase(project)}/${usagePath}`, fields: usageFields },
+    updateMask: { fieldPaths: Object.keys(usageFields) },
+    currentDocument: usageDoc?.updateTime ? { updateTime: usageDoc.updateTime } : { exists: false }
+  };
+  const writes = [
+    {
+      update: { name: `${firestoreBase(project)}/users/${senderUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(senderBalance - amount) } } } } } },
+      updateMask: { fieldPaths: ["state.balance"] },
+      currentDocument: { updateTime: sender.updateTime }
+    },
+    {
+      update: { name: `${firestoreBase(project)}/users/${recipientUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(recipientBalance + amount) } } } } } },
+      updateMask: { fieldPaths: ["state.balance"] },
+      currentDocument: { updateTime: recipient.updateTime }
+    },
+    usageWrite
+  ];
+  const commit = await firestoreCommit(project, writes, accessToken);
+  if (!commit.ok) {
+    const code = String(commit.data?.error?.status || `HTTP_${commit.status}`).slice(0, 60);
+    const detail = String(commit.data?.error?.message || "Firestore не принял запись.").slice(0, 240);
+    const isConflict = commit.status === 409 || code === "ABORTED" || code === "FAILED_PRECONDITION";
+    return reply({
+      error: isConflict ? `Данные одновременно изменились (${code}). Обнови CaseUp и попробуй ещё раз.` : `Ошибка Firestore (${code}): ${detail}`,
+      code: isConflict ? "write_conflict" : "firestore_error"
+    }, isConflict ? 409 : 500);
+  }
+  return reply({
+    ok: true, amount, balance: senderBalance - amount, used: newUsed,
+    limit, remaining: limit === null ? null : Math.max(0, limit - newUsed),
+    resetAt, tier
+  });
 }
 
 export default {
@@ -251,6 +485,9 @@ export default {
     if (request.method !== "POST") return reply({ error: "Используй POST." }, 405);
     try {
       if (url.pathname === "/telegram/link/create") return await createTelegramLink(request, env);
+      if (url.pathname === "/subscriptions/invoice") return await createSubscriptionInvoice(request, env);
+      if (url.pathname === "/subscriptions/status") return await subscriptionStatus(request, env);
+      if (url.pathname === "/subscriptions/owner-grant") return await ownerGrantSuprime(request, env);
       if (url.pathname === "/bonus/claim") return await claimDailyBonus(request, env);
       if (url.pathname === "/" || url.pathname === "") return await transferAps(request, env);
       return reply({ error: "Неизвестный адрес запроса." }, 404);
