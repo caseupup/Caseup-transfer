@@ -33,6 +33,16 @@ async function googleAccessToken(sa) {
   return data.access_token;
 }
 function firestoreBase(project) { return `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents`; }
+// Firestore REST commit writes require a resource name, not the REST URL.
+function firestoreDocumentName(project, path) { return `projects/${project}/databases/(default)/documents/${path}`; }
+function validGameUsername(value) {
+  const name = String(value || "");
+  if (!/^[\p{L}\p{N}_\p{Extended_Pictographic}\uFE0F\u200D\u{1F3FB}-\u{1F3FF}]+$/u.test(name)) return false;
+  const count = typeof Intl.Segmenter === "function"
+    ? [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(name)].length
+    : [...name].length;
+  return count >= 3 && count <= 16;
+}
 async function getDoc(project, path, token) {
   const res = await fetch(`${firestoreBase(project)}/${path}`, { headers: { Authorization: `Bearer ${token}` } });
   if (res.status === 404) return null;
@@ -271,7 +281,7 @@ async function ownerGrantAps(request, env) {
   const base = firestoreBase(project);
   const write = {
     update: {
-      name: `${base}/users/${uid}`,
+      name: firestoreDocumentName(project, `users/${uid}`),
       fields: { state: { mapValue: { fields: {
         balance: { integerValue: String(newBalance) }
       } } } }
@@ -349,12 +359,12 @@ async function settleSuccessfulPayment(message, env) {
     source: firestoreString("telegram-stars"), paymentChargeId: firestoreString(payment.telegram_payment_charge_id || "")
   };
   const subscriptionUpdate = {
-    update: { name: `${base}/${subscriptionPath}`, fields: subscriptionFields },
+    update: { name: firestoreDocumentName(project, subscriptionPath), fields: subscriptionFields },
     updateMask: { fieldPaths: Object.keys(subscriptionFields) },
     currentDocument: subscriptionDoc?.updateTime ? { updateTime: subscriptionDoc.updateTime } : { exists: false }
   };
   const invoiceUpdate = {
-    update: { name: `${base}/${invoicePath}`, fields: {
+    update: { name: firestoreDocumentName(project, invoicePath), fields: {
       status: firestoreString("paid"), paidAt: firestoreNumber(now),
       telegramPaymentChargeId: firestoreString(payment.telegram_payment_charge_id || "")
     } },
@@ -410,7 +420,7 @@ async function claimDailyBonus(request, env) {
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ writes: [{
-      update: { name: `${base}/users/${uid}`, fields: { state: { mapValue: { fields: {
+      update: { name: firestoreDocumentName(project, `users/${uid}`), fields: { state: { mapValue: { fields: {
         balance: { integerValue: String(newBalance) },
         bonusAt: { doubleValue: String(now) }
       } } } } },
@@ -444,7 +454,7 @@ async function transferAps(request, env) {
   const amount = body.amount;
   const username = String(body.username || "").trim().replace(/^@/, "");
   if (!Number.isSafeInteger(amount) || amount <= 0) return reply({ error: "Укажи целое количество апов больше нуля." }, 400);
-  if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) return reply({ error: "Некорректный юзернейм." }, 400);
+  if (!validGameUsername(username)) return reply({ error: "Ник должен содержать 3–16 символов: буквы, цифры, _, эмодзи без пробелов." }, 400);
 
   const senderUid = await verifyFirebaseUser(idToken);
   const { project, accessToken } = await firebaseContext(env);
@@ -493,18 +503,18 @@ async function transferAps(request, env) {
     updatedAt: firestoreNumber(now)
   };
   const usageWrite = {
-    update: { name: `${firestoreBase(project)}/${usagePath}`, fields: usageFields },
+    update: { name: firestoreDocumentName(project, usagePath), fields: usageFields },
     updateMask: { fieldPaths: Object.keys(usageFields) },
     currentDocument: usageDoc?.updateTime ? { updateTime: usageDoc.updateTime } : { exists: false }
   };
   const writes = [
     {
-      update: { name: `${firestoreBase(project)}/users/${senderUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(senderBalance - amount) } } } } } },
+      update: { name: firestoreDocumentName(project, `users/${senderUid}`), fields: { state: { mapValue: { fields: { balance: { integerValue: String(senderBalance - amount) } } } } } },
       updateMask: { fieldPaths: ["state.balance"] },
       currentDocument: { updateTime: sender.updateTime }
     },
     {
-      update: { name: `${firestoreBase(project)}/users/${recipientUid}`, fields: { state: { mapValue: { fields: { balance: { integerValue: String(recipientBalance + amount) } } } } } },
+      update: { name: firestoreDocumentName(project, `users/${recipientUid}`), fields: { state: { mapValue: { fields: { balance: { integerValue: String(recipientBalance + amount) } } } } } },
       updateMask: { fieldPaths: ["state.balance"] },
       currentDocument: { updateTime: recipient.updateTime }
     },
