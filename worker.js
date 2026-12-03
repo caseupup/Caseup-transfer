@@ -76,7 +76,7 @@ async function verifyFirebaseUser(idToken) {
   });
   const data = await res.json();
   const user = data.users?.[0];
-  if (!res.ok || !user?.localId || user.emailVerified !== true) throw new Error("Войди в подтверждённый аккаунт CaseUp заново.");
+  if (!res.ok || !user?.localId || (user.emailVerified !== true && !user.phoneNumber)) throw new Error("Войди в подтверждённый аккаунт CaseUp заново.");
   return user.localId;
 }
 async function firebaseContext(env) {
@@ -380,7 +380,13 @@ async function claimDailyBonus(request, env) {
   if (!profile || !profile.updateTime) return reply({ error: "Профиль CaseUp не найден." }, 404);
   const telegramUserId = strField(profile, "telegramUserId");
   if (!telegramUserId) return reply({ ok: false, code: "telegram_not_linked", error: "Сначала привяжи Telegram к профилю CaseUp." }, 409);
-  const member = await telegramApi(env, "getChatMember", { chat_id: "@Caseupup", user_id: Number(telegramUserId) });
+  let member;
+  try {
+    member = await telegramApi(env, "getChatMember", { chat_id: "@Caseupup", user_id: Number(telegramUserId) });
+  } catch (error) {
+    console.error("Telegram membership check failed:", error);
+    return reply({ error: "Не удалось проверить подписку на @Caseupup. Проверь, что бот добавлен в канал и имеет право проверять участников, затем попробуй ещё раз.", code: "telegram_check_failed" }, 503);
+  }
   const isMember = ["creator", "administrator", "member"].includes(member.status) || (member.status === "restricted" && member.is_member === true);
   if (!isMember) return reply({ ok: false, code: "not_subscribed", error: "Ты пока не подписан на канал @Caseupup." }, 403);
 
