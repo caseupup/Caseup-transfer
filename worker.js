@@ -234,12 +234,59 @@ async function ownerGrantSuprime(request, env) {
   const startedAt = active?.startedAt || now;
   const expiresAt = (active?.tier === "suprime" ? active.expiresAt : now) + duration;
   const fields = { tier: firestoreString("suprime"), startedAt: firestoreNumber(startedAt), expiresAt: firestoreNumber(expiresAt), source: firestoreString("owner-grant") };
-  const base = firestoreBase(project);
-  const write = { update: { name: `${base}/${path}`, fields }, updateMask: { fieldPaths: Object.keys(fields) }, currentDocument: previous?.updateTime ? { updateTime: previous.updateTime } : { exists: false } };
-  const result = await firestoreCommit(project, [write], accessToken);
-  if (!result.ok) return reply({ error: "Не удалось сохранить Suprime. Обнови страницу и попробуй снова." }, 409);
+  try {
+    // PATCH with an explicit field mask creates the document when absent and
+    // updates only subscription fields when it already exists.
+    await patchDoc(project, path, fields, accessToken);
+  } catch (error) {
+    console.error("Owner Suprime grant Firestore PATCH failed:", error);
+    return reply({ error: error?.message || "Не удалось сохранить Suprime в Firestore." }, 409);
+  }
   return reply({ ok: true, subscription: { tier: "suprime", startedAt, expiresAt, source: "owner-grant" } });
 }
+async function ownerGrantAps(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const idToken = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!idToken) return reply({ error: "Необходим вход в CaseUp." }, 401);
+  const uid = await verifyFirebaseUser(idToken);
+  if (uid !== "pfn6jICaIkZxBxwUDzlplkiuHYn1") return reply({ error: "Нет доступа." }, 403);
+
+  const body = await request.json().catch(() => ({}));
+  const amount = body.amount;
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    return reply({ error: "Укажи целое количество апов больше нуля." }, 400);
+  }
+
+  const { project, accessToken } = await firebaseContext(env);
+  const profile = await getDoc(project, `users/${uid}`, accessToken);
+  if (!profile?.updateTime) return reply({ error: "Профиль владельца не найден." }, 404);
+
+  const oldBalance = balanceField(profile);
+  if (!Number.isSafeInteger(oldBalance) || oldBalance < 0 ||
+      !Number.isSafeInteger(oldBalance + amount)) {
+    return reply({ error: "Слишком большое число для баланса." }, 409);
+  }
+
+  const newBalance = oldBalance + amount;
+  const base = firestoreBase(project);
+  const write = {
+    update: {
+      name: `${base}/users/${uid}`,
+      fields: { state: { mapValue: { fields: {
+        balance: { integerValue: String(newBalance) }
+      } } } }
+    },
+    updateMask: { fieldPaths: ["state.balance"] },
+    currentDocument: { updateTime: profile.updateTime }
+  };
+  const committed = await firestoreCommit(project, [write], accessToken);
+  if (!committed.ok) {
+    console.error("Owner balance grant Firestore commit failed:", committed.status, committed.data?.error?.message || committed.data);
+    return reply({ error: "Баланс изменился одновременно. Обнови страницу и попробуй ещё раз." }, 409);
+  }
+  return reply({ ok: true, balance: newBalance, amount });
+}
+
 async function subscriptionStatus(request, env) {
   const auth = request.headers.get("Authorization") || "";
   const idToken = auth.startsWith("Bearer ") ? auth.slice(7) : "";
@@ -488,6 +535,7 @@ export default {
       if (url.pathname === "/subscriptions/invoice") return await createSubscriptionInvoice(request, env);
       if (url.pathname === "/subscriptions/status") return await subscriptionStatus(request, env);
       if (url.pathname === "/subscriptions/owner-grant") return await ownerGrantSuprime(request, env);
+      if (url.pathname === "/owner/grant-aps") return await ownerGrantAps(request, env);
       if (url.pathname === "/bonus/claim") return await claimDailyBonus(request, env);
       if (url.pathname === "/" || url.pathname === "") return await transferAps(request, env);
       return reply({ error: "Неизвестный адрес запроса." }, 404);
