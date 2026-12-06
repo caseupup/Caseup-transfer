@@ -224,31 +224,78 @@ async function ownerGrantSuprime(request, env) {
   const auth = request.headers.get("Authorization") || "";
   const idToken = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   if (!idToken) return reply({ error: "Необходим вход в CaseUp." }, 401);
+
   const ownerUid = await verifyFirebaseUser(idToken);
-  if (ownerUid !== "pfn6jICaIkZxBxwUDzlplkiuHYn1") return reply({ error: "Нет доступа." }, 403);
+  if (ownerUid !== "pfn6jICaIkZxBxwUDzlplkiuHYn1") {
+    return reply({ error: "Нет доступа." }, 403);
+  }
+
   const body = await request.json().catch(() => ({}));
   const username = String(body.username || "").trim().replace(/^@/, "");
-  if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) return reply({ error: "Некорректный юзернейм. Используй 3–16 символов: латинские буквы, цифры и _." }, 400);
+  if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) {
+    return reply({ error: "Некорректный юзернейм. Используй 3–16 символов: латинские буквы, цифры и _." }, 400);
+  }
+
   const { project, accessToken } = await firebaseContext(env);
   const usernameDoc = await getDoc(project, `usernames/${encodeURIComponent(username.toLowerCase())}`, accessToken);
   const targetUid = strField(usernameDoc, "uid");
-  if (!targetUid) return reply({ error: "Игрок с таким ником не найден." }, 404);
+  if (!targetUid) return reply({ error: `Игрок @${username} не найден. Проверь написание ника.` }, 404);
+
   const targetProfile = await getDoc(project, `users/${targetUid}`, accessToken);
   if (!targetProfile) return reply({ error: "Профиль игрока не найден." }, 404);
-  const targetUsername = strField(targetProfile, "username") || username;
+  const targetUsername = strField(targetProfile, "username");
+  if (!targetUsername || targetUsername.toLowerCase() !== username.toLowerCase()) {
+    return reply({ error: "Индекс ника игрока не совпадает с профилем. Обнови ник/индекс и попробуй снова." }, 409);
+  }
+
   const path = `subscriptions/${targetUid}`;
   const previous = await getDoc(project, path, accessToken);
   const active = activeSubscriptionFromDoc(previous);
-  const now = Date.now(), duration = 30 * 24 * 60 * 60 * 1000;
-  const startedAt = active?.startedAt || now;
+  const now = Date.now();
+  const duration = 30 * 24 * 60 * 60 * 1000;
+  const startedAt = active?.tier === "suprime" ? (active.startedAt || now) : now;
   const expiresAt = (active?.tier === "suprime" ? active.expiresAt : now) + duration;
-  const fields = { tier: firestoreString("suprime"), startedAt: firestoreNumber(startedAt), expiresAt: firestoreNumber(expiresAt), source: firestoreString("owner-grant") };
-  try { await patchDoc(project, path, fields, accessToken); }
-  catch (error) {
-    console.error("Owner Suprime grant Firestore PATCH failed:", error);
-    return reply({ error: error?.message || "Не удалось сохранить Suprime в Firestore." }, 409);
+  const fields = {
+    tier: firestoreString("suprime"),
+    startedAt: firestoreNumber(startedAt),
+    expiresAt: firestoreNumber(expiresAt),
+    source: firestoreString("owner-grant")
+  };
+
+  // Commit with a precondition so concurrent grants cannot silently overwrite one another.
+  const base = firestoreBase(project);
+  const write = {
+    update: { name: `${base}/${path}`, fields },
+    updateMask: { fieldPaths: Object.keys(fields) },
+    currentDocument: previous?.updateTime
+      ? { updateTime: previous.updateTime }
+      : { exists: false }
+  };
+  const committed = await firestoreCommit(project, [write], accessToken);
+  if (!committed.ok) {
+    const detail = String(committed.data?.error?.message || "Firestore не принял запись.").slice(0, 220);
+    console.error("Owner Suprime grant commit failed:", committed.status, detail);
+    return reply({ error: `Не удалось сохранить Suprime игроку @${targetUsername}: ${detail}` }, committed.status === 409 ? 409 : 500);
   }
-  return reply({ ok: true, username: targetUsername, subscription: { tier: "suprime", startedAt, expiresAt, source: "owner-grant" } });
+
+  // Verify the actual stored document before reporting success to the owner.
+  const saved = await getDoc(project, path, accessToken);
+  const verified = activeSubscriptionFromDoc(saved);
+  if (!verified || verified.tier !== "suprime" || verified.expiresAt < expiresAt) {
+    console.error("Owner Suprime grant verification failed:", targetUid, saved?.fields);
+    return reply({ error: `Firestore не подтвердил выдачу Suprime игроку @${targetUsername}. Обнови страницу и проверь подписку.` }, 500);
+  }
+
+  return reply({
+    ok: true,
+    username: targetUsername,
+    subscription: {
+      tier: "suprime",
+      startedAt: verified.startedAt,
+      expiresAt: verified.expiresAt,
+      source: strField(saved, "source")
+    }
+  });
 }
 async function ownerGrantAps(request, env) {
   const auth = request.headers.get("Authorization") || "";
