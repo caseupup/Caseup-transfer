@@ -265,7 +265,7 @@ async function ownerGrantSuprime(request, env) {
   // Commit with a precondition so concurrent grants cannot silently overwrite one another.
   const base = firestoreBase(project);
   const write = {
-    update: { name: `${base}/${path}`, fields },
+    update: { name: `projects/${project}/databases/(default)/documents/${path}`, fields },
     updateMask: { fieldPaths: Object.keys(fields) },
     currentDocument: previous?.updateTime
       ? { updateTime: previous.updateTime }
